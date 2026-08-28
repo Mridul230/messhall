@@ -6,6 +6,9 @@ import cors from 'cors';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
+import { loadConfig } from './config.js';
+
+const config = loadConfig();
 
 function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization;
@@ -14,7 +17,7 @@ function requireAuth(req, res, next) {
   }
   const token = authHeader.split(' ')[1];
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = jwt.verify(token, config.jwtSecret);
     req.student = decoded;
     next();
   } catch (error) {
@@ -36,8 +39,6 @@ io.on('connection', (socket) => {
   });
 });
 const prisma = new PrismaClient();
-const PORT = 3001;
-
 app.use(cors());
 app.use(express.json());
 
@@ -66,7 +67,7 @@ app.post('/students/login', async (req, res) => {
     if (!student) return res.status(401).json({ error: 'Invalid email or password' });
     const isValid = await bcrypt.compare(password, student.passwordHash);
     if (!isValid) return res.status(401).json({ error: 'Invalid email or password' });
-    const token = jwt.sign({ studentId: student.id }, process.env.JWT_SECRET, { expiresIn: '1d' });
+    const token = jwt.sign({ studentId: student.id }, config.jwtSecret, { expiresIn: '1d' });
     res.json({ token, student: { id: student.id, name: student.name } });
   } catch (error) {
     console.error(error);
@@ -223,6 +224,6 @@ app.patch('/bookings/:id/cancel', requireAuth, async (req, res) => {
   }
 });
 
-httpServer.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+httpServer.listen(config.port, () => {
+  console.log(`Server running on http://localhost:${config.port}`);
 });
