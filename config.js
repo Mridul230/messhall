@@ -33,6 +33,30 @@ function parsePort(value, errors) {
   return port;
 }
 
+function parseCorsOrigins(value, errors) {
+  if (!hasValue(value)) {
+    errors.push('CORS_ORIGINS is required.');
+    return [];
+  }
+
+  const origins = new Set();
+  for (const candidate of value.split(',')) {
+    const origin = candidate.trim();
+
+    try {
+      const url = new URL(origin);
+      if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.origin !== origin) {
+        throw new Error('Invalid origin');
+      }
+      origins.add(origin);
+    } catch {
+      errors.push(`CORS_ORIGINS contains an invalid origin: ${origin || '(empty)'}.`);
+    }
+  }
+
+  return [...origins];
+}
+
 export function loadConfig(env = process.env) {
   const errors = [];
 
@@ -49,6 +73,7 @@ export function loadConfig(env = process.env) {
   }
 
   const port = parsePort(env.PORT, errors);
+  const corsOrigins = parseCorsOrigins(env.CORS_ORIGINS, errors);
 
   if (errors.length > 0) {
     throw new Error(`Invalid runtime configuration:\n- ${errors.join('\n- ')}`);
@@ -58,5 +83,6 @@ export function loadConfig(env = process.env) {
     databaseUrl: env.DATABASE_URL,
     jwtSecret: env.JWT_SECRET,
     port,
+    corsOrigins,
   };
 }

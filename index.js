@@ -7,8 +7,12 @@ import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { loadConfig } from './config.js';
+import { createHttpCorsOptions, createSocketAllowRequest, createSocketCorsOptions } from './cors-options.js';
 
 const config = loadConfig();
+const httpCorsOptions = createHttpCorsOptions(config.corsOrigins);
+const socketCorsOptions = createSocketCorsOptions(config.corsOrigins);
+const socketAllowRequest = createSocketAllowRequest(config.corsOrigins);
 
 function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization;
@@ -28,7 +32,8 @@ function requireAuth(req, res, next) {
 const app = express();
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
-  cors: { origin: '*' }, // tighten this to your frontend's actual origin later
+  cors: socketCorsOptions,
+  allowRequest: socketAllowRequest,
 });
 
 io.on('connection', (socket) => {
@@ -39,7 +44,7 @@ io.on('connection', (socket) => {
   });
 });
 const prisma = new PrismaClient();
-app.use(cors());
+app.use(cors(httpCorsOptions));
 app.use(express.json());
 
 app.get('/', (req, res) => {
