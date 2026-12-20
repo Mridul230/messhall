@@ -1,3 +1,6 @@
+import { rateLimit } from 'express-rate-limit';
+import { approvedId } from './approvals.js';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import 'dotenv/config';
@@ -14,21 +17,23 @@ const httpCorsOptions = createHttpCorsOptions(config.corsOrigins);
 const socketCorsOptions = createSocketCorsOptions(config.corsOrigins);
 const socketAllowRequest = createSocketAllowRequest(config.corsOrigins);
 
+async function identity(token) {
+  const { studentId } = jwt.verify(token, config.jwtSecret);
+  if (!Number.isSafeInteger(studentId) || studentId < 1) throw new Error('Invalid identity');
+  const student = await prisma.student.findUniqueOrThrow({
+    where: { id: studentId }, select: { role: true, organizationId: true },
+  });
+  return { studentId, ...student };
+}
+
 async function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'No token provided' });
-  }
-  const token = authHeader.split(' ')[1];
   try {
-    const decoded = jwt.verify(token, config.jwtSecret);
-    if (!Number.isSafeInteger(decoded.studentId) || decoded.studentId < 1) throw new Error('Invalid token');
-    const student = await prisma.student.findUnique({ where: { id: decoded.studentId }, select: { id: true, role: true } });
-    if (!student) return res.status(401).json({ error: 'Invalid or expired token' });
-    req.student = { studentId: student.id, role: student.role };
+    const header = req.get('authorization') || '';
+    if (!header.startsWith('Bearer ')) return res.sendStatus(401);
+    req.student = await identity(header.slice(7));
     next();
-  } catch (error) {
-    return res.status(401).json({ error: 'Invalid or expired token' });
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired token' });
   }
 }
 
@@ -46,16 +51,33 @@ const io = new Server(httpServer, {
   allowRequest: socketAllowRequest,
 });
 
-io.on('connection', (socket) => {
-  console.log('Client connected:', socket.id);
-
-  socket.on('disconnect', () => {
-    console.log('Client disconnected:', socket.id);
-  });
+const room = id => 'organization:' + id;
+io.use(async (socket, next) => {
+  try {
+    socket.data.student = await identity(socket.handshake.auth.token);
+    next();
+  } catch {
+    next(new Error('Sign in required'));
+  }
 });
+io.on('connection', socket => socket.join(room(socket.data.student.organizationId)));
 const prisma = new PrismaClient();
 app.use(cors(httpCorsOptions));
-app.use(express.json());
+app.use(express.json({ limit: '16kb' }));
+if (process.env.RENDER === 'true') app.set('trust proxy', 1);
+const throttle = (limit, windowMs, options = {}) => rateLimit({
+  windowMs, limit, legacyHeaders: false, standardHeaders: 'draft-7',
+  message: { error: 'Too many requests. Wait a few minutes and try again.' },
+  ...options,
+});
+app.use(['/organizations', '/students/login', '/students/signup', '/admin/recover'],
+  throttle(30, 10 * 60_000, { skipSuccessfulRequests: true }));
+app.use(['/organizations', '/students/signup'], throttle(60, 10 * 60_000));
+const perStudent = throttle(60, 60_000, { keyGenerator: req => String(req.student.studentId) });
+app.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
 
 app.get('/', (req, res) => {
   res.json({ message: 'MessHall API is running' });
@@ -63,35 +85,97 @@ app.get('/', (req, res) => {
 
 // ---------- AUTH ----------
 
-app.post('/students/signup', async (req, res) => {
-  try {
-    const { name, email, password } = req.body ?? {};
-    if (typeof name !== 'string' || !name.trim() || name.length > 100 || typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof password !== 'string' || password.length < 12 || Buffer.byteLength(password) > 72) {
-      return res.status(400).json({ error: 'Provide a valid name, email and password (12-72 bytes)' });
+function session(student) {
+  const { id, name, role, organization } = student;
+  const token = jwt.sign({ studentId: id }, config.jwtSecret, { expiresIn: '1d' });
+  return { token, student: { id, name, role, organization: {
+    name: organization.name,
+    ...(role === 'ADMIN' ? { code: organization.code } : {}),
+  } } };
+}
+
+const codeOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
+
+function register(createOrganization) {
+  return async (req, res) => {
+    const { name, email, password, organizationName, code } = req.body ?? {};
+    if (typeof name !== 'string' || !name.trim() || name.length > 100 ||
+        typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        typeof password !== 'string' || password.length < 12 || Buffer.byteLength(password) > 72) {
+      return res.status(400).json({ error: 'Enter a name, valid email and password (12 characters minimum, 72 bytes maximum).' });
     }
-    const passwordHash = await bcrypt.hash(password, 10);
-    const student = await prisma.student.create({ data: { name: name.trim(), email: email.toLowerCase(), passwordHash } });
-    res.status(201).json({ id: student.id, name: student.name, email: student.email });
-  } catch (error) {
-    console.error(error);
-    res.status(400).json({ error: 'Could not create student account' });
+    if (createOrganization && (typeof organizationName !== 'string' ||
+        !organizationName.trim() || organizationName.length > 100)) {
+      return res.status(400).json({ error: 'Enter an organization name.' });
+    }
+    const approvalId = createOrganization && approvedId(organizationName, email, req.body.approvalKey);
+    if (createOrganization && !approvalId) {
+      return res.status(403).json({ error: 'Check the approved organization name, owner email and one-time key.' });
+    }
+    try {
+      const org = createOrganization ? null : await prisma.organization.findUnique({ where: { code: codeOf(code) } });
+      if (!createOrganization && !org) return res.status(400).json({ error: 'Check your organization code.' });
+      // Nested creation commits the new organization and its first administrator together.
+      const student = await prisma.student.create({
+        data: {
+          name: name.trim(), email: email.toLowerCase(), passwordHash: await bcrypt.hash(password, 10),
+          role: createOrganization ? 'ADMIN' : 'STUDENT',
+          organization: createOrganization
+            ? { create: { approvalId, name: organizationName.trim(), code: randomBytes(10).toString('hex').toUpperCase() } }
+            : { connect: { id: org.id } },
+        },
+        include: { organization: true },
+      });
+      res.status(201).json(session(student));
+    } catch (error) {
+      if (error.code === 'P2002') return res.status(409).json({ error: 'Account already exists. Try signing in.' });
+      res.status(500).json({ error: 'Registration failed.' });
+    }
+  };
+}
+
+app.post('/organizations', register(true));
+app.post('/students/signup', register(false));
+app.post('/students/login', async (req, res) => {
+  const { email, password, code } = req.body ?? {};
+  if (typeof email !== 'string' || typeof password !== 'string') return res.sendStatus(400);
+  const organization = codeOf(code) ? { code: codeOf(code) } : { id: 1 };
+  const student = await prisma.student.findFirst({
+    where: { email: email.toLowerCase(), organization }, include: { organization: true },
+  });
+  if (!student || !(await bcrypt.compare(password, student.passwordHash))) {
+    return res.status(401).json({ error: 'Check your organization code, email and password.' });
   }
+  res.json(session(student));
 });
 
-app.post('/students/login', async (req, res) => {
-  try {
-    const { email, password } = req.body ?? {};
-    if (typeof email !== 'string' || typeof password !== 'string') return res.status(400).json({ error: 'Email and password are required' });
-    const student = await prisma.student.findUnique({ where: { email: email.toLowerCase() } });
-    if (!student) return res.status(401).json({ error: 'Invalid email or password' });
-    const isValid = await bcrypt.compare(password, student.passwordHash);
-    if (!isValid) return res.status(401).json({ error: 'Invalid email or password' });
-    const token = jwt.sign({ studentId: student.id }, config.jwtSecret, { expiresIn: '1d' });
-    res.json({ token, student: { id: student.id, name: student.name, role: student.role } });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: 'Login failed' });
+// Recover using the same owner credentials without requiring the shared join code.
+app.post('/admin/recover', async (req, res) => {
+  const { organizationName, email, password } = req.body ?? {};
+  if (![organizationName, email, password].every(v => typeof v === 'string' && v.trim())) {
+    return res.status(400).json({ error: 'Enter the organization name and admin credentials.' });
   }
+  const owners = await prisma.student.findMany({
+    where: { email: email.trim().toLowerCase(), role: 'ADMIN', organization: { name: organizationName.trim() } },
+    include: { organization: true }, take: 2,
+  });
+  if (owners.length !== 1 || !await bcrypt.compare(password, owners[0].passwordHash)) {
+    return res.status(401).json({ error: 'Could not verify a unique owner. Check your details or contact your operator.' });
+  }
+  res.json(session(owners[0]));
+});
+
+app.post('/admin/rotate-code', requireAuth, requireAdmin, perStudent, async (req, res) => {
+  const { password } = req.body ?? {};
+  const admin = await prisma.student.findUniqueOrThrow({ where: { id: req.student.studentId } });
+  if (typeof password !== 'string' || !await bcrypt.compare(password, admin.passwordHash)) {
+    return res.status(403).json({ error: 'Check your administrator password.' });
+  }
+  const org = await prisma.organization.update({
+    where: { id: req.student.organizationId },
+    data: { code: randomBytes(10).toString('hex').toUpperCase() }, select: { code: true },
+  });
+  res.json(org);
 });
 
 app.get('/students/me', requireAuth, async (req, res) => {
@@ -100,67 +184,76 @@ app.get('/students/me', requireAuth, async (req, res) => {
   res.json({ id: student.id, name: student.name, email: student.email, role: student.role });
 });
 
-app.get('/students/lookup', requireAuth, async (req, res) => {
+app.get('/students/lookup', requireAuth, perStudent, async (req, res) => {
   const email = req.query.email;
   if (typeof email !== 'string' || !email.trim()) return res.status(400).json({ error: 'Email is required' });
-  const student = await prisma.student.findUnique({ where: { email: email.trim().toLowerCase() }, select: { id: true, name: true } });
+  const student = await prisma.student.findFirst({ where: { organizationId: req.student.organizationId, email: email.trim().toLowerCase() }, select: { id: true, name: true } });
   if (!student) return res.status(404).json({ error: 'Student not found' });
   res.json(student);
 });
 
 // ---------- BATCHES ----------
 
+const validPool = p => p && ['BOYS', 'GIRLS', 'MIXED'].includes(p.type) &&
+  isPositiveId(p.capacity) && p.capacity <= 2147483647;
+const poolData = ({ type, capacity }) => ({ type, capacity, remainingSeats: capacity });
+
 app.post('/batches', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const { date, startTime, endTime } = req.body;
-    const batch = await prisma.batch.create({
-      data: { date: new Date(date), startTime, endTime },
-    });
-    res.status(201).json(batch);
-  } catch (error) {
-    console.error(error);
-    res.status(400).json({ error: 'Could not create batch' });
+  const { date, startTime, endTime, pools = [] } = req.body ?? {};
+  const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(date) ||
+      !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10) !== date.slice(0,10) ||
+      typeof startTime !== 'string' || typeof endTime !== 'string' ||
+      !time.test(startTime) || !time.test(endTime) || startTime >= endTime ||
+      !Array.isArray(pools) || !pools.every(validPool) ||
+      new Set(pools.map(p => p.type)).size !== pools.length) {
+    return res.status(400).json({ error: 'Check the date, time range and pool capacities.' });
   }
+  const { organizationId } = req.student;
+  const batch = await prisma.batch.create({
+    data: { organizationId, date: new Date(date), startTime, endTime, pools: { create: pools.map(poolData) } },
+    include: { pools: true },
+  });
+  io.to(room(organizationId)).emit('poolUpdated', { batchId: batch.id });
+  res.status(201).json(batch);
 });
 
-app.get('/batches', async (req, res) => {
-  try {
-    const batches = await prisma.batch.findMany({ include: { pools: true } });
-    res.json(batches);
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: 'Could not fetch batches' });
-  }
+app.get('/batches', requireAuth, async (req, res) => {
+  res.json(await prisma.batch.findMany({
+    where: { organizationId: req.student.organizationId }, include: { pools: true },
+    orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
+  }));
 });
-
-// ---------- POOLS ----------
 
 app.post('/pools', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const { batchId, type, capacity } = req.body;
-    const pool = await prisma.pool.create({
-      data: { batchId, type, capacity, remainingSeats: capacity },
-    });
-    res.status(201).json(pool);
-  } catch (error) {
-    console.error(error);
-    res.status(400).json({ error: 'Could not create pool' });
-  }
+  const { batchId } = req.body ?? {};
+  const { organizationId } = req.student;
+  if (!isPositiveId(batchId) || !validPool(req.body)) return res.sendStatus(400);
+  if (!await prisma.batch.findFirst({ where: { id: batchId, organizationId } })) return res.sendStatus(404);
+  const pool = await prisma.pool.create({ data: { batchId, ...poolData(req.body) } });
+  io.to(room(organizationId)).emit('poolUpdated', { poolId: pool.id });
+  res.status(201).json(pool);
 });
 
-app.get('/pools', async (req, res) => {
-  try {
-    const pools = await prisma.pool.findMany({ include: { batch: true } });
-    res.json(pools);
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: 'Could not fetch pools' });
-  }
+app.get('/pools', requireAuth, async (req, res) => {
+  res.json(await prisma.pool.findMany({
+    where: { batch: { organizationId: req.student.organizationId } }, include: { batch: true },
+  }));
+});
+
+app.get('/admin/bookings', requireAuth, requireAdmin, async (req, res) => {
+  res.json(await prisma.booking.findMany({
+    where: { pool: { batch: { organizationId: req.student.organizationId } } },
+    include: { pool: { include: { batch: true } }, members: {
+      include: { student: { select: { name: true } } },
+    } },
+    orderBy: { createdAt: 'desc' },
+  }));
 });
 
 // ---------- BOOKINGS ----------
 
-app.post('/bookings', requireAuth, async (req, res) => {
+app.post('/bookings', requireAuth, perStudent, async (req, res) => {
   const { poolId, studentIds } = req.body ?? {};
   if (!isPositiveId(poolId) || !Array.isArray(studentIds) || studentIds.some((id) => !isPositiveId(id)) || new Set(studentIds).size !== studentIds.length || !studentIds.includes(req.student.studentId)) {
     return res.status(400).json({ error: 'Provide a valid pool and distinct student IDs including yourself' });
@@ -178,9 +271,9 @@ app.post('/bookings', requireAuth, async (req, res) => {
       for (const studentId of [...studentIds].sort((a, b) => a - b)) {
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(17001, ${studentId}::integer)::text`;
       }
-      const memberCount = await tx.student.count({ where: { id: { in: studentIds } } });
+      const memberCount = await tx.student.count({ where: { organizationId: req.student.organizationId, id: { in: studentIds } } });
       if (memberCount !== studentIds.length) throw new Error('STUDENT_NOT_FOUND');
-      const pool = await tx.pool.findUnique({ where: { id: poolId }, select: { batchId: true } });
+      const pool = await tx.pool.findFirst({ where: { id: poolId, batch: { organizationId: req.student.organizationId } }, select: { batchId: true } });
       if (!pool) throw new Error('POOL_NOT_FOUND');
       const existing = await tx.bookingMember.findFirst({
         where: { studentId: { in: studentIds }, booking: { status: 'CONFIRMED', pool: { batchId: pool.batchId } } },
@@ -218,7 +311,7 @@ app.post('/bookings', requireAuth, async (req, res) => {
     });
 
     res.status(201).json(result);
-    io.emit('poolUpdated', { poolId: result.poolId });
+    io.to(room(req.student.organizationId)).emit('poolUpdated', { poolId: result.poolId });
   } catch (error) {
     if (error.message === 'NOT_ENOUGH_SEATS') {
       return res.status(409).json({ error: 'Not enough seats remaining in this pool' });
@@ -233,21 +326,21 @@ app.post('/bookings', requireAuth, async (req, res) => {
 
 app.get('/bookings/me', requireAuth, async (req, res) => {
   const bookings = await prisma.booking.findMany({
-    where: { members: { some: { studentId: req.student.studentId } } },
+    where: { pool: { batch: { organizationId: req.student.organizationId } }, members: { some: { studentId: req.student.studentId } } },
     include: { pool: { include: { batch: true } }, members: { include: { student: { select: { id: true, name: true } } } } },
     orderBy: { createdAt: 'desc' },
   });
   res.json(bookings);
 });
 
-app.patch('/bookings/:id/cancel', requireAuth, async (req, res) => {
+app.patch('/bookings/:id/cancel', requireAuth, perStudent, async (req, res) => {
   try {
     const { id } = req.params;
     const bookingId = Number(id);
     if (!isPositiveId(bookingId)) return res.status(400).json({ error: 'Invalid booking ID' });
 
     const result = await prisma.$transaction(async (tx) => {
-      const booking = await tx.booking.findUnique({ where: { id: bookingId } });
+      const booking = await tx.booking.findFirst({ where: { id: bookingId, pool: { batch: { organizationId: req.student.organizationId } } } });
 
       if (!booking) {
         throw new Error('NOT_FOUND');
@@ -273,7 +366,7 @@ app.patch('/bookings/:id/cancel', requireAuth, async (req, res) => {
     });
 
     res.json(result);
-    io.emit('poolUpdated', { poolId: result.poolId });
+    io.to(room(req.student.organizationId)).emit('poolUpdated', { poolId: result.poolId });
   } catch (error) {
     if (error.message === 'NOT_FOUND') {
       return res.status(404).json({ error: 'Booking not found' });
@@ -285,6 +378,11 @@ app.patch('/bookings/:id/cancel', requireAuth, async (req, res) => {
     console.error(error);
     res.status(400).json({ error: 'Could not cancel booking' });
   }
+});
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  res.status(error.status === 400 ? 400 : 500).json({ error: 'Could not complete request.' });
 });
 
 httpServer.listen(config.port, () => {

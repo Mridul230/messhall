@@ -18,6 +18,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL with hostname db}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS}
+      ORG_APPROVALS: ${ORG_APPROVALS:-}
       PORT: 3001
     ports:
       - "3001:3001"
