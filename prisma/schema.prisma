@@ -19,8 +19,15 @@ model Student {
   email        String    @unique
   passwordHash String
   createdAt    DateTime  @default(now())
+  role         Role      @default(STUDENT)
 
   bookingMemberships BookingMember[]
+  organizedBookings Booking[] @relation("Organizer")
+}
+
+enum Role {
+  STUDENT
+  ADMIN
 }
 
 model Batch {
@@ -62,6 +69,8 @@ model Booking {
   groupSize Int
   status    BookingStatus @default(CONFIRMED)
   createdAt DateTime      @default(now())
+  organizerId Int?
+  organizer Student? @relation("Organizer", fields: [organizerId], references: [id])
 
   members   BookingMember[]
 }
@@ -72,4 +81,5 @@ model BookingMember {
   bookingId Int
   student   Student  @relation(fields: [studentId], references: [id])
   studentId Int
+
 }

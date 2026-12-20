@@ -1,6 +1,7 @@
 import axios from 'axios';
 
-const TOKEN = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdHVkZW50SWQiOjEsImlhdCI6MTc4NTY3NzgzNiwiZXhwIjoxNzg1NzY0MjM2fQ.nxaLrx2KVxA2k61WPJSZY7ATLxo6bqVoZsxSud6g8Wc';
+const TOKEN = process.env.TEST_TOKEN;
+if (!TOKEN) throw new Error('Set TEST_TOKEN to a valid test account token');
 const POOL_ID = 1; // update this to your fresh test pool's id
 
 async function attemptBooking(studentId) {
