@@ -1,11 +1,10 @@
 import { io } from 'socket.io-client';
 
-const socket = io('http://localhost:3001');
-
-socket.on('connect', () => {
-  console.log('Connected to server, listening for poolUpdated events...');
+if (!process.env.TEST_TOKEN) throw new Error('Set TEST_TOKEN for a local test student.');
+const socket = io('http://localhost:3001', {
+  auth: { token: process.env.TEST_TOKEN },
+  extraHeaders: { Origin: process.env.CORS_ORIGINS || 'http://localhost:5173' },
 });
-
-socket.on('poolUpdated', (data) => {
-  console.log('Received poolUpdated event:', data);
-});
+socket.on('connect_error', error => console.error(error.message));
+socket.on('connect', () => console.log('Listening for this organization’s pool updates.'));
+socket.on('poolUpdated', data => console.log('Updated', data));
